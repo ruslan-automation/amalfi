@@ -429,6 +429,10 @@ body[data-built=true] #enter{transition:opacity .2s,transform .15s}
 body[data-buffer=true] #swipeHint{opacity:1}body[data-buffer=true] #swipeHint>*{display:none!important}
 body[data-buffer=true] #swipeHint:after{content:'Загружаем стройку…';font-size:14px;background:#1a110abf;padding:9px 16px;border-radius:20px}
 body[data-buffer=true] #enter{visibility:hidden}
+#wait{pointer-events:none}
+#wait:not([hidden])::before{content:'';display:inline-block;width:12px;height:12px;vertical-align:-2px;border-radius:50%;margin-right:9px;border:1.5px solid #fff5;border-top-color:currentColor;animation:openVilla .85s linear infinite}
+@keyframes openVilla{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){#wait:not([hidden])::before{animation:none}}
 </style>
 </head>
 <body>
@@ -809,7 +813,7 @@ return {draw(v){state=v;render(v)},resize:prepare}
 ;
 // Loading the runtime and creating a WebGL context are separate. A 2D plan
 // remains usable before either one finishes and on devices with no WebGL.
-let T,point,libraryTask,preparedWorld
+let T,point,libraryTask
 const libraryURL='media/villa3d-d9a3b811bfec.js'
 const budgetMode=()=>navigator.connection?.saveData||/^(2g|slow-2g)$/.test(navigator.connection?.effectiveType)||navigator.deviceMemory<=2
 function idle(fn){
@@ -898,24 +902,46 @@ async function surfaceMap(src){
  texture.anisotropy=4;texture.needsUpdate=true
  return texture
 }
-function prepareWorld(){
- if(!preparedWorld){
-  preparedWorld=Promise.all([
-   surfaceMap('media/materials-1a9533b14e5d.webp').catch(()=>surfaceMap(imgs.finish)),surfaceMap(imgs.coast),
-   surfaceMap(data.garden),surfaceMap(data.relief),lightBytes(),bakeGeometry()
-  ]).catch(e=>{preparedWorld=null;throw e})
- }
- return preparedWorld
+// Build the meshes and compile the programs while the textures download.
+async function primeTexture(map){
+ const [texture]=await Promise.all([map,ensure3D()])
+ r.initTexture(texture)
+ return texture
 }
-let warmPending=false
+function prepareWorld(){
+ return Promise.all([
+  primeTexture(surfaceMap('media/materials-1a9533b14e5d.webp').catch(()=>surfaceMap(imgs.finish))),
+  primeTexture(surfaceMap(imgs.coast)),primeTexture(surfaceMap(data.relief))
+ ])
+}
+// The garden is sampled only by the interior sky and glass during the stair trip.
+let gardenTask
+function stairGarden(){
+ if(!gardenTask)gardenTask=surfaceMap(data.garden).catch(e=>{gardenTask=null;throw e})
+ return gardenTask
+}
+let warmPending=false,cancelWorldWait
+async function enterModel(){
+ const interrupt=new Promise(ok=>{cancelWorldWait=()=>ok(false)})
+ $('wait').textContent='Открываю 3D…'
+ try{return await Promise.race([ensureWorld().then(()=>true),interrupt])}
+ finally{cancelWorldWait=null;endWait();$('wait').textContent='Открываю виллу…'}
+}
+function planIntent(){
+ if(!world&&illustrated()&&!document.hidden&&!budgetMode())ensureWorld().catch(()=>{})
+}
+function canWarm(){
+ if(world||level<1.5||budgetMode()||mode!=='outside'||busy||document.hidden)return false
+ if(!clipOK)return !!works
+ if(Math.abs(targetShot-paintedShot)>10)return false
+ return !playback||bufferedAt(Math.min(clip.duration-.05,clip.currentTime+2))
+}
 function warmWorld(){
- if(warmPending||preparedWorld||world||level<3.25||budgetMode()||mode!=='outside')return
+ if(warmPending||!canWarm())return
  warmPending=true
  idle(()=>{
   warmPending=false
-  if(!document.hidden&&mode==='outside'&&level>=3.25&&!busy&&!budgetMode()){
-   prepareWorld().catch(()=>{})
-  }
+  if(canWarm())ensureWorld().catch(()=>{})
  })
 }
 function plateReady(f){
@@ -992,7 +1018,15 @@ function ensureWorld(){
  return world
 }
 async function makeWorld(){
- const [[atlas,coast,garden,relief,ambient,parts]]=await Promise.all([prepareWorld(),ensure3D()])
+ const [[tex,coastMap,detailMap]]=await Promise.all([prepareWorld(),compileWorld()])
+ uniforms.common.atlas.value=tex
+ uniforms.common.garden.value=coastMap
+ uniforms.common.relief.value=detailMap
+ sky.material.uniforms.coast.value=coastMap
+}
+async function compileWorld(){
+ const [ambient,parts]=await Promise.all([lightBytes(),bakeGeometry(),ensure3D()])
+ const atlas=null,coast=null,relief=null,garden=null
  scene=new T.Scene()
  const common={relief:{value:relief},garden:{value:garden},atlas:{value:atlas},evening:{value:0},clock:{value:0},cutaway:{value:1}}
  const lamps=lightSpots.map(row=>({value:row.map(q=>vec(...q))}))
@@ -1015,7 +1049,12 @@ async function makeWorld(){
   obj.matrixAutoUpdate=false
   scene.add(obj)
  }
- preparedWorld=null
+ await r.compileAsync?.(scene,cam)
+ // Upload buffers behind the facade/flat plan. No camera or scene changes.
+ if((mode==='outside'||illustrated())&&!document.hidden){
+  r.setScissor(0,0,1,1);r.setScissorTest(true)
+  try{r.render(scene,cam)}finally{r.setScissorTest(false)}
+ }
 }
 function resize(){
  if(!isReady)return
@@ -1642,6 +1681,8 @@ function playState(value){
 }
 function cancel(){
  takeCamera()
+ stopPlayback()
+ cancelWorldWait?.()
  walking++;building++
  playState(false);indicateBuild(false)
 }
@@ -1673,10 +1714,11 @@ function indicateBuild(value){
  b.setAttribute('aria-label',b.title)
  stateIcon(b,value?'pause':'play')
 }
-function showStage(v){
- level=clamp(v,0,6);works?.draw(level)
- body.dataset.built=level>5.85?'true':'false'
- if(ready&&level>=3.25)warmWorld()
+function showStage(v,fromMovie=false){
+ level=clamp(v,0,6)
+ if(!fromMovie)works?.draw(level)
+ body.dataset.built=level>5.85&&(!clipOK||paintedShot>=188)?'true':'false'
+ if(ready&&level>=1.5)warmWorld()
  if(ready&&!works&&!constructionLoad)ensureWorks().catch(report)
  const k=Math.round(level)
  $('scrub').value=level
@@ -1700,6 +1742,11 @@ async function buildTo(to,auto=false){
   showStage(0)
   await dissolve(before)
   if(building!==token)return
+ }
+ if(auto&&clipOK&&to===6&&!reduced.matches){
+  const ok=await runMovie(token)
+  if(token!==building)return
+  if(ok){showStage(to);indicateBuild(false);return}
  }
  const start=level
  await tween((auto?1090:390)*Math.abs(to-start)+160,p=>{
@@ -1917,10 +1964,10 @@ async function approachFloor(floor){
  }
 }
 async function plan(level=ui.floor,restore=false,modelView=useModel){
- if(level===2){await ensureWorld();return liftFloors()}
+ if(level===2){if(await enterModel())return liftFloors();return}
  const fromStack=mode==='plan'&&ui.floor===2
  if(fromStack){modelView=false;restore=false}
- if(modelView)await ensureWorld()
+ if(modelView){if(!await enterModel())return}
  else{
   const image=plateReady(level)
   if(fromStack&&!reduced.matches){
@@ -1962,7 +2009,8 @@ function openRoom(i){
 async function goStair(){
  const down=ui.floor===1,front=down?11:9,end=down?9:11,id=walking
  // Enter the photograph first, then line up with the 3D flight.
- await Promise.all([ensureWorld(),active===front?null:walkTo(front)])
+ const [_,garden]=await Promise.all([ensureWorld(),stairGarden(),active===front?null:walkTo(front)])
+ uniforms.common.garden.value=garden
  if(id!==walking)return
  prepareMap(end)
  const begin={...view},turn=short(pose[front].north-(down?54:0)*rad-begin.yaw)
@@ -2211,15 +2259,138 @@ function renderSource(src,f){
  const pixelW=src.videoWidth||src.naturalWidth,pixelH=src.videoHeight||src.naturalHeight
  ctx.drawImage(src,sx*pixelW/w,sy*pixelH/h,sw*pixelW/w,sh*pixelH/h,0,0,dstW,dstH)
  site.dataset.shot=String(f);paintedShot=f
+ if(clipOK&&mode==='outside')body.dataset.built=level>5.85&&f>=188?'true':'false'
+}
+// The play button follows decoded frames. Seeking is reserved for direct manipulation.
+let playback=null,seekFrame=0,settleTimer=0,bufferTimer=0,lastChange=0
+function scrubMovie(l){
+ const next=Math.round(l*32)
+ if(next!==targetShot)lastChange=performance.now()
+ targetShot=next
+ requestShot()
+}
+function clearBuffer(){
+ clearTimeout(bufferTimer);bufferTimer=0
+ if(clipOK)delete body.dataset.buffer
+}
+function showBuffer(){
+ if(bufferTimer||mode!=='outside')return
+ bufferTimer=setTimeout(()=>{
+  bufferTimer=0
+  if(mode==='outside'&&clipOK)body.dataset.buffer='true'
+ },320)
+}
+function stopPlayback(){
+ playback?.finish(true)
+ clearBuffer()
+}
+function runMovie(token){
+ return new Promise(resolve=>{
+  let callback=0,raf=0,stopped=false,lastPresented=performance.now(),lastNative=lastPresented
+  const previousRate=clip.playbackRate
+  let lastFrame=-1
+  function frame(n){
+   if(stopped||clip.seeking||clip.readyState<2||token!==building||n<=lastFrame)return
+   lastFrame=n
+   // Keep the source cadence if the connection cannot sustain fast playback.
+   if(n>=16&&n<150&&clip.playbackRate>1&&!bufferedAt(clip.currentTime+1))clip.playbackRate=1
+   if(n===paintedShot)return
+   lastPresented=performance.now()
+   clearBuffer()
+   renderSource(clip,n)
+   targetShot=n
+   showStage(n/32,true)
+  }
+  function presented(t,metadata){
+   if(stopped)return
+   lastNative=performance.now()
+   frame(clamp(Math.round(metadata.mediaTime*24),0,192))
+   callback=clip.requestVideoFrameCallback(presented)
+  }
+  function tick(t){
+   if(stopped)return
+   if(token!==building||mode!=='outside')return finish(true)
+   if(clip.ended)return ended()
+   if(!callback||t-lastNative>120)frame(clamp(Math.floor(clip.currentTime*24),0,192))
+   if(!document.hidden&&t-lastPresented>9000)return finish(false)
+   raf=requestAnimationFrame(tick)
+  }
+  function ended(){
+   if(stopped)return
+   frame(192)
+   finish(true)
+  }
+  function failed(){finish(false)}
+  function finish(ok){
+   if(stopped)return
+   stopped=true
+   if(callback)clip.cancelVideoFrameCallback?.(callback)
+   cancelAnimationFrame(raf)
+   clip.removeEventListener('ended',ended)
+   clip.removeEventListener('waiting',showBuffer)
+   clip.removeEventListener('error',failed)
+   clip.pause()
+   clip.playbackRate=previousRate
+   clearBuffer()
+   playback=null
+   resolve(ok)
+  }
+  cancelAnimationFrame(seekFrame);seekFrame=0
+  clearTimeout(settleTimer)
+  playback={finish}
+  clip.addEventListener('ended',ended)
+  clip.addEventListener('waiting',showBuffer)
+  clip.addEventListener('error',failed)
+  try{
+   const position=level*32/24
+   if(clip.ended||Math.abs(clip.currentTime-position)>.045)clip.currentTime=position
+   clip.playbackRate=1.2
+   if(clip.requestVideoFrameCallback)callback=clip.requestVideoFrameCallback(presented)
+   raf=requestAnimationFrame(tick)
+   clip.play()?.catch(failed)
+  }catch{failed()}
+ })
+}
+function bufferedAt(t){
+ for(let i=0;i<clip.buffered.length;i++){
+  if(clip.buffered.start(i)<=t&&clip.buffered.end(i)>=t)return true
+ }
+ return false
 }
 function requestShot(){
- if(!clipOK||clip.seeking||paintedShot===targetShot)return
- clip.currentTime=(targetShot+.18)/24
+ if(!clipOK||playback||clip.seeking||seekFrame)return
+ clearTimeout(settleTimer)
+ if(paintedShot===targetShot){clearBuffer();return}
+ seekFrame=requestAnimationFrame(()=>{
+  seekFrame=0
+  if(playback||clip.seeking||paintedShot===targetShot)return
+  const t=(targetShot+.18)/24
+  if(bufferedAt(t))clip.currentTime=t
+  else{
+   // Follow the buffered frames during a continuous drag. Once the finger
+   // stops, fetch the exact target even if the buffer is still moving.
+   if(performance.now()-lastChange>=140){
+    showBuffer()
+    clip.currentTime=t
+    return
+   }
+   for(let i=0;i<clip.buffered.length;i++){
+    const tail=Math.floor(clip.buffered.end(i)*24)-2
+    if(targetShot>tail&&tail>paintedShot+1&&clip.buffered.start(i)<=clip.currentTime){
+     clip.currentTime=(tail+.18)/24
+     return
+    }
+   }
+   settleTimer=setTimeout(requestShot,32)
+  }
+ })
 }
 clip.addEventListener('seeked',()=>{
- if(!clipOK||clip.seeking)return
+ if(!clipOK||clip.seeking||playback)return
  const f=clamp(Math.floor(clip.currentTime*24+.001),0,192)
  renderSource(clip,f)
+ if(f===targetShot)clearBuffer()
+ warmWorld()
  requestShot()
 })
 const photos=stages.map(()=>new Image())
@@ -2233,7 +2404,7 @@ function ensureWorks(){
   clip.onloadeddata=()=>{
    reset();clipOK=true
    renderSource(clip,0)
-   works={draw(l){targetShot=Math.round(l*32);requestShot()},
+   works={draw:scrubMovie,
           resize(){if(!clip.seeking)renderSource(clip,paintedShot)}}
    works.draw(level);resolve()
   }
@@ -2262,6 +2433,9 @@ async function init(){
   node.addEventListener('wheel',warm,{passive:true})
  }
  ready=true;body.dataset.ready='true'
+ for(const b of [$('dimension'),$('floors').querySelector('[data-level="2"]')]){
+  for(const name of ['pointerenter','focus','pointerdown'])b.addEventListener(name,planIntent,{passive:true})
+ }
  if(!budgetMode()&&!location.hash){
   requestAnimationFrame(()=>requestAnimationFrame(()=>idle(()=>{
    if(!document.hidden&&mode==='outside'&&!busy)library().catch(()=>{})
